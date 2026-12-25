@@ -19,12 +19,13 @@ from ctypes import (
     byref,
     c_char_p,
     c_int32,
-    c_long,
     c_uint32,
     c_void_p,
-    create_string_buffer,
 )
 from ctypes.util import find_library
+
+from rubicon.objc import ObjCClass, ObjCInstance, ns_from_py, py_from_ns
+from rubicon.objc.runtime import objc_id
 
 _iokit = CDLL(
     find_library("IOKit") or "/System/Library/Frameworks/IOKit.framework/IOKit"
@@ -55,15 +56,8 @@ kIOCalloutDeviceKey = "IOCalloutDevice"
 kIORegistryIterateRecursively = 0x00000001
 kIORegistryIterateParents = 0x00000002
 
-kCFStringEncodingUTF8 = 0x08000100
-kCFNumberSInt32Type = 3
-
 kCFAllocatorDefault = None
 kCFRunLoopDefaultMode = c_void_p.in_dll(_cf, "kCFRunLoopDefaultMode")
-_kCFTypeDictionaryKeyCallBacks = c_void_p.in_dll(_cf, "kCFTypeDictionaryKeyCallBacks")
-_kCFTypeDictionaryValueCallBacks = c_void_p.in_dll(
-    _cf, "kCFTypeDictionaryValueCallBacks"
-)
 
 
 class IOException(Exception):
@@ -71,20 +65,6 @@ class IOException(Exception):
 
 
 # CoreFoundation
-_cf.CFStringCreateWithCString.restype = c_void_p
-_cf.CFStringCreateWithCString.argtypes = [c_void_p, c_char_p, c_uint32]
-_cf.CFStringGetCString.restype = c_uint32
-_cf.CFStringGetCString.argtypes = [c_void_p, c_void_p, c_long, c_uint32]
-_cf.CFStringGetLength.restype = c_long
-_cf.CFStringGetLength.argtypes = [c_void_p]
-_cf.CFStringGetTypeID.restype = c_long
-_cf.CFGetTypeID.restype = c_long
-_cf.CFGetTypeID.argtypes = [c_void_p]
-_cf.CFNumberCreate.restype = c_void_p
-_cf.CFNumberCreate.argtypes = [c_void_p, c_long, c_void_p]
-_cf.CFDictionaryCreateMutable.restype = c_void_p
-_cf.CFDictionaryCreateMutable.argtypes = [c_void_p, c_long, c_void_p, c_void_p]
-_cf.CFDictionarySetValue.argtypes = [c_void_p, c_void_p, c_void_p]
 _cf.CFRetain.restype = c_void_p
 _cf.CFRetain.argtypes = [c_void_p]
 _cf.CFRelease.argtypes = [c_void_p]
@@ -101,20 +81,6 @@ CFRunLoopRemoveSource = _cf.CFRunLoopRemoveSource
 def CFRunLoopAddSource(run_loop, source, mode):
     """Add an ``IONotificationPort`` run loop source (as returned by :meth:`IONotificationPort.getRunLoopSource`)"""
     _cf.CFRunLoopAddSource(run_loop, source, mode)
-
-
-def _cfstring(text):
-    return _cf.CFStringCreateWithCString(
-        None, text.encode("utf-8"), kCFStringEncodingUTF8
-    )
-
-
-def _to_str(cfstr):
-    size = _cf.CFStringGetLength(cfstr) * 4 + 1  # worst case UTF-8 expansion
-    buf = create_string_buffer(size)
-    if not _cf.CFStringGetCString(cfstr, buf, size, kCFStringEncodingUTF8):
-        raise ValueError("CFString conversion failed")
-    return buf.value.decode("utf-8")
 
 
 # IOKit
@@ -155,48 +121,18 @@ _iokit.IORegistryEntrySearchCFProperty.argtypes = [
 ]
 
 
-class CFMutableDictionary(object):
-    """Minimal `dict`-like wrapper around a CFMutableDictionaryRef accepting `str` and `int` keys and values"""
-
-    def __init__(self):
-        self._ref = _cf.CFDictionaryCreateMutable(
-            None,
-            0,
-            byref(_kCFTypeDictionaryKeyCallBacks),
-            byref(_kCFTypeDictionaryValueCallBacks),
-        )
-
-    def __del__(self):
-        _cf.CFRelease(self._ref)
-
-    @staticmethod
-    def _convert(value):
-        if isinstance(value, str):
-            return _cfstring(value)
-        if isinstance(value, int):
-            number = c_int32(value)
-            return _cf.CFNumberCreate(None, kCFNumberSInt32Type, byref(number))
-        raise TypeError("unsupported value type %s" % type(value).__name__)
-
-    def __setitem__(self, key, value):
-        cfkey, cfvalue = self._convert(key), self._convert(value)
-        _cf.CFDictionarySetValue(
-            self._ref, cfkey, cfvalue
-        )  # the dictionary retains both
-        _cf.CFRelease(cfkey)
-        _cf.CFRelease(cfvalue)
-
-
 def IOServiceMatching(name=kIOUSBDeviceClassName):
     """Create a matching dictionary that specifies an IOService class match.
 
     Reimplements the `simple C function`_ in pure python.
 
-    Returns a :class:`CFMutableDictionary` with a special `kIOProviderClassKey` entry.
+    Returns an ``NSMutableDictionary`` (toll-free bridged to ``CFMutableDictionaryRef``)
+    with a special `kIOProviderClassKey` entry.  It behaves very much like a `dict`;
+    `str` and `int` values are converted by rubicon-objc.
 
     .. _`simple C function`: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IOServiceMatching
     """
-    dct = CFMutableDictionary()
+    dct = ObjCClass("NSMutableDictionary").dictionary()
     dct[kIOProviderClassKey] = name
     return dct
 
@@ -214,21 +150,15 @@ def IORegistryEntrySearchCFProperty(
 
     .. _IORegistryEntrySearchCFProperty: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IORegistryEntrySearchCFProperty
     """
-    cfkey = _cfstring(key)
-    try:
-        prop = _iokit.IORegistryEntrySearchCFProperty(
-            entry, plane.encode(), cfkey, allocator, options
-        )
-    finally:
-        _cf.CFRelease(cfkey)
+    cfkey = ns_from_py(key)  # toll-free bridged to CFStringRef
+    prop = _iokit.IORegistryEntrySearchCFProperty(
+        entry, plane.encode(), cfkey.ptr, allocator, options
+    )
     if not prop:
         return None
-    try:
-        if _cf.CFGetTypeID(prop) == _cf.CFStringGetTypeID():
-            return _to_str(prop)
-        return None
-    finally:
-        _cf.CFRelease(prop)
+    value = py_from_ns(ObjCInstance(objc_id(prop)))  # retains its own reference
+    _cf.CFRelease(prop)  # the Copy rule handed us a +1 reference
+    return value if isinstance(value, str) else None
 
 
 class IOIterator(object):
@@ -376,10 +306,10 @@ class IONotificationPort(object):
             _receivers[refcon] = attr
             it = c_uint32()
             _cf.CFRetain(
-                matching._ref
+                matching.ptr
             )  # IOServiceAddMatchingNotification consumes one reference
             ret = _iokit.IOServiceAddMatchingNotification(
-                self._obj, k.encode(), matching._ref, n, refcon, byref(it)
+                self._obj, k.encode(), matching.ptr, n, refcon, byref(it)
             )
             if ret:
                 raise IOException(ret)

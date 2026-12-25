@@ -14,6 +14,9 @@ def test_matching_dictionary_and_notification_port():
     matching[IOKit.kUSBVendorID] = 0x0451
     matching[IOKit.kUSBProductID] = 0xF432
 
+    assert matching[IOKit.kIOProviderClassKey] == "IOUSBDevice"
+    assert matching[IOKit.kUSBVendorID] == 0x0451
+
     class Receiver:
         def on_path_match(self, paths):
             pass
