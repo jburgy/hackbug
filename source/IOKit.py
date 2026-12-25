@@ -12,6 +12,8 @@ Everything is done with :mod:`ctypes` against the IOKit and CoreFoundation frame
 .. _mach: http://en.wikipedia.org/wiki/Mach_(kernel)
 """
 
+import asyncio
+import threading
 from ctypes import (
     CDLL,
     CFUNCTYPE,
@@ -90,9 +92,11 @@ _cf.CFRelease.argtypes = [c_void_p]
 _cf.CFRunLoopGetCurrent.restype = c_void_p
 _cf.CFRunLoopAddSource.argtypes = [c_void_p, c_void_p, c_void_p]
 _cf.CFRunLoopRun.argtypes = []
+_cf.CFRunLoopStop.argtypes = [c_void_p]
 
 CFRunLoopGetCurrent = _cf.CFRunLoopGetCurrent
 CFRunLoopRun = _cf.CFRunLoopRun
+CFRunLoopStop = _cf.CFRunLoopStop
 
 
 def CFRunLoopAddSource(run_loop, source, mode):
@@ -395,6 +399,50 @@ class IONotificationPort(object):
         .. _IONotificationPortGetRunLoopSource: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IONotificationPortGetRunLoopSource
         """
         return _iokit.IONotificationPortGetRunLoopSource(self._obj)
+
+    async def events(self, matching):
+        """Asynchronously yield ``(event, path)`` tuples, with event ``"match"`` or ``"terminate"``.
+
+        A helper thread runs the CFRunLoop that IOKit needs and hands each
+        notification to the running asyncio loop with ``call_soon_threadsafe``.
+        Close the generator (``aclose()`` or leaving the ``async for``) to stop the thread.
+        """
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+
+        def forward(event):
+            def callback(_self, paths):
+                for path in paths:
+                    loop.call_soon_threadsafe(queue.put_nowait, (event, path))
+
+            return callback
+
+        class Receiver:
+            on_path_match = forward("match")
+            on_path_terminate = forward("terminate")
+
+        iterators = self.addMatchingNotifications(matching, Receiver())
+        run_loop = []
+        ready = threading.Event()
+
+        def run():
+            current = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(current, self.getRunLoopSource(), kCFRunLoopDefaultMode)
+            run_loop.append(current)
+            ready.set()
+            CFRunLoopRun()
+
+        thread = threading.Thread(target=run, name="IOKit-runloop", daemon=True)
+        thread.start()
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            ready.wait()
+            CFRunLoopStop(run_loop[0])
+            thread.join()
+            for iterator in iterators.values():
+                iterator.release()
 
 
 if __name__ == "__main__":

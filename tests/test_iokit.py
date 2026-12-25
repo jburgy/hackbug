@@ -23,3 +23,21 @@ def test_matching_dictionary_and_notification_port():
 
     assert list(iterators) == ["on_path_match"]
     assert port.getRunLoopSource()
+
+
+def test_events_stops_cleanly_without_devices():
+    import asyncio
+
+    from source import IOKit
+
+    matching = IOKit.IOServiceMatching()
+    matching[IOKit.kUSBVendorID] = 0xFFFF
+    matching[IOKit.kUSBProductID] = 0xFFFF
+
+    async def main():
+        events = IOKit.IONotificationPort().events(matching)
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(anext(events), timeout=0.5)
+        await events.aclose()
+
+    asyncio.run(main())
