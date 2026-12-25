@@ -1,154 +1,239 @@
 #!/usr/bin/env python
 
-'''Python bindings for the `I/O Kit`_ framework
+"""Python bindings for the `I/O Kit`_ framework
 
 The `I/O Kit`_ is a collection of system frameworks, libraries, tools, and other resources for creating device drivers in OS X.
 It is based on an object-oriented programming model implemented in a restricted form of C++ that omits features unsuitable for
 use within a multithreaded kernel.  Many of its entry points are wrappers for corresponding mach_ functions.
 
+Everything is done with :mod:`ctypes` against the IOKit and CoreFoundation frameworks, so no third-party package is required.
 
 .. _`I/O Kit`: https://developer.apple.com/library/mac/#documentation/devicedrivers/conceptual/IOKitFundamentals/Introduction/Introduction.html
 .. _mach: http://en.wikipedia.org/wiki/Mach_(kernel)
-'''
+"""
 
-from CoreFoundation import (  # type: ignore[missing-imports]
-    CFDictionaryCreateMutable,
-    CFRunLoopAddSource,
-    CFRunLoopGetCurrent,
-    CFRunLoopRun,
-    CFRunLoopSourceRef,
-    CFSTR,
-    IOException,
-    kCFAllocatorDefault,
-    kCFRunLoopDefaultMode,
-    kCFTypeDictionaryKeyCallBacks,
-    kCFTypeDictionaryValueCallBacks,
+import asyncio
+from ctypes import (
+    CDLL,
+    CFUNCTYPE,
+    byref,
+    c_char_p,
+    c_int32,
+    c_uint32,
+    c_void_p,
 )
-from ctypes import CDLL, CFUNCTYPE, byref, c_char_p, c_int32, c_uint32, c_void_p, py_object
-from objc import pyobjc_id, objc_object  # type: ignore[missing-imports]
+from ctypes.util import find_library
 
-_iokit = CDLL('/System/Library/Frameworks/iokit.framework/iokit')
+from rubicon.objc import ObjCClass, ObjCInstance, ns_from_py, py_from_ns
+from rubicon.objc.runtime import objc_id
 
-kUSBVendorID	    		= 'idVendor'
-kUSBProductID	    	    	= 'idProduct'
+_iokit = CDLL(
+    find_library("IOKit") or "/System/Library/Frameworks/IOKit.framework/IOKit"
+)
+_cf = CDLL(
+    find_library("CoreFoundation")
+    or "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+)
 
-kIOUSBDeviceClassName		= 'IOUSBDevice'
-kIOUSBInterfaceClassName	= 'IOUSBInterface'
+kUSBVendorID = "idVendor"
+kUSBProductID = "idProduct"
 
-kIOPublishNotification		= 'IOServicePublish'
-kIOFirstPublishNotification	= 'IOServiceFirstPublish'
-kIOMatchedNotification		= 'IOServiceMatched'
-kIOFirstMatchNotification	= 'IOServiceFirstMatch'
-kIOTerminatedNotification	= 'IOServiceTerminate'
+kIOUSBDeviceClassName = "IOUSBDevice"
+kIOUSBInterfaceClassName = "IOUSBInterface"
 
-kIOMasterPortDefault		= c_void_p.in_dll(_iokit, 'kIOMasterPortDefault')
-kIOProviderClassKey		= 'IOProviderClass'
+kIOPublishNotification = "IOServicePublish"
+kIOFirstPublishNotification = "IOServiceFirstPublish"
+kIOMatchedNotification = "IOServiceMatched"
+kIOFirstMatchNotification = "IOServiceFirstMatch"
+kIOTerminatedNotification = "IOServiceTerminate"
 
-kIOServicePlane			= 'IOService'
-kIOBSDNameKey			= 'BSD Name'
-kIOCalloutDeviceKey		= 'IOCalloutDevice'
-kIORegistryIterateRecursively	= 0x00000001
-kIORegistryIterateParents	= 0x00000002
+kIOMasterPortDefault = 0  # MACH_PORT_NULL selects the default master port
+kIOProviderClassKey = "IOProviderClass"
 
+kIOServicePlane = "IOService"
+kIOBSDNameKey = "BSD Name"
+kIOCalloutDeviceKey = "IOCalloutDevice"
+kIORegistryIterateRecursively = 0x00000001
+kIORegistryIterateParents = 0x00000002
+
+kCFAllocatorDefault = None
+kCFRunLoopDefaultMode = c_void_p.in_dll(_cf, "kCFRunLoopDefaultMode")
+
+
+class IOException(Exception):
+    """Raised when an I/O Kit call returns a non-zero kern_return_t"""
+
+
+# CoreFoundation
+_cf.CFRetain.restype = c_void_p
+_cf.CFRetain.argtypes = [c_void_p]
+_cf.CFRelease.argtypes = [c_void_p]
+_cf.CFRunLoopGetCurrent.restype = c_void_p
+_cf.CFRunLoopAddSource.argtypes = [c_void_p, c_void_p, c_void_p]
+_cf.CFRunLoopRun.argtypes = []
+_cf.CFRunLoopRemoveSource.argtypes = [c_void_p, c_void_p, c_void_p]
+
+CFRunLoopGetCurrent = _cf.CFRunLoopGetCurrent
+CFRunLoopRun = _cf.CFRunLoopRun
+CFRunLoopRemoveSource = _cf.CFRunLoopRemoveSource
+
+
+def CFRunLoopAddSource(run_loop, source, mode):
+    """Add an ``IONotificationPort`` run loop source (as returned by :meth:`IONotificationPort.getRunLoopSource`)"""
+    _cf.CFRunLoopAddSource(run_loop, source, mode)
+
+
+# IOKit
 _iokit.IONotificationPortCreate.restype = c_void_p
-_iokit.IONotificationPortCreate.argtypes = [c_void_p]
+_iokit.IONotificationPortCreate.argtypes = [c_uint32]
 
 _iokit.IONotificationPortDestroy.argtypes = [c_void_p]
 
-NOTIFICATION = CFUNCTYPE(None, py_object, c_void_p)
+# void (*IOServiceMatchingCallback)(void *refcon, io_iterator_t iterator)
+NOTIFICATION = CFUNCTYPE(None, c_void_p, c_uint32)
 
 _iokit.IOServiceAddMatchingNotification.restype = c_int32
-_iokit.IOServiceAddMatchingNotification.argtypes = [c_void_p, c_char_p, c_void_p, NOTIFICATION, py_object, c_void_p]
+_iokit.IOServiceAddMatchingNotification.argtypes = [
+    c_void_p,
+    c_char_p,
+    c_void_p,
+    NOTIFICATION,
+    c_void_p,
+    c_void_p,
+]
 
-_iokit.IOObjectRelease.argtypes = [c_void_p]
+_iokit.IOIteratorNext.restype = c_uint32
+_iokit.IOIteratorNext.argtypes = [c_uint32]
+
+_iokit.IOObjectRelease.restype = c_int32
+_iokit.IOObjectRelease.argtypes = [c_uint32]
 
 _iokit.IONotificationPortGetRunLoopSource.restype = c_void_p
 _iokit.IONotificationPortGetRunLoopSource.argtypes = [c_void_p]
 
 _iokit.IORegistryEntrySearchCFProperty.restype = c_void_p
-_iokit.IORegistryEntrySearchCFProperty.argtypes = [c_void_p, c_void_p, c_void_p, c_void_p, c_uint32]
+_iokit.IORegistryEntrySearchCFProperty.argtypes = [
+    c_uint32,
+    c_char_p,
+    c_void_p,
+    c_void_p,
+    c_uint32,
+]
 
-def IOServiceMatching(name = kIOUSBDeviceClassName):
-    '''Create a matching dictionary that specifies an IOService class match.
 
-    Reimplements the `simple C function`_ in pure python using pyobjc_ CoreFoundation classes
-    instead of using ctypes to wrap it and having to promote its result to an `objc_object`.
+def IOServiceMatching(name=kIOUSBDeviceClassName):
+    """Create a matching dictionary that specifies an IOService class match.
 
-    Returns a CFMutableDictionaryRef_ with a special `kIOProviderClassKey` entry.
-    A CFMutableDictionaryRef_ behaves very much like a `dict`.
+    Reimplements the `simple C function`_ in pure python.
+
+    Returns an ``NSMutableDictionary`` (toll-free bridged to ``CFMutableDictionaryRef``)
+    with a special `kIOProviderClassKey` entry.  It behaves very much like a `dict`;
+    `str` and `int` values are converted by rubicon-objc.
 
     .. _`simple C function`: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IOServiceMatching
-    .. _pyobjc: http://pythonhosted.org/pyobjc/
-    .. _CFMutableDictionaryRef: https://developer.apple.com/library/mac/#documentation/CoreFoundation/Reference/CFMutableDictionaryRef/Reference/reference.html    
-    '''
-    dct = CFDictionaryCreateMutable(None, 0, kCFTypeDictionaryKeyCallBacks, kCFTypeDictionaryValueCallBacks)
+    """
+    dct = ObjCClass("NSMutableDictionary").dictionary()
     dct[kIOProviderClassKey] = name
     return dct
 
-def raw_ptr(obj):
-    '''Get pyobjc CFString raw pointer
 
-    to pass it to IOKit functions via ctypes'''
-    return pyobjc_id(obj.nsstring())
+def IORegistryEntrySearchCFProperty(
+    entry,
+    plane,
+    key,
+    allocator=kCFAllocatorDefault,
+    options=kIORegistryIterateRecursively,
+):
+    """IORegistryEntrySearchCFProperty_ wrapper
 
-def IORegistryEntrySearchCFProperty(entry, plane, key, allocator=kCFAllocatorDefault, options=kIORegistryIterateRecursively):
-    '''IORegistryEntrySearchCFProperty_ wrapper
+    Returns the property as a `str` (or `None` if it is missing or not a string).
 
     .. _IORegistryEntrySearchCFProperty: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IORegistryEntrySearchCFProperty
-    '''
-    prop = _iokit.IORegistryEntrySearchCFProperty(entry, plane, raw_ptr(CFSTR(key)), kCFAllocatorDefault, kIORegistryIterateRecursively)
-    return objc_object(c_void_p = prop)
+    """
+    cfkey = ns_from_py(key)  # toll-free bridged to CFStringRef
+    prop = _iokit.IORegistryEntrySearchCFProperty(
+        entry, plane.encode(), cfkey.ptr, allocator, options
+    )
+    if not prop:
+        return None
+    value = py_from_ns(ObjCInstance(objc_id(prop)))  # retains its own reference
+    _cf.CFRelease(prop)  # the Copy rule handed us a +1 reference
+    return value if isinstance(value, str) else None
+
 
 class IOIterator(object):
-    '''Abstraction to iterate over a collection of `I/O Kit`_ objects
+    """Abstraction to iterate over a collection of `I/O Kit`_ objects
 
-    Returned by IOServiceGetMatchingServices_ and IOServiceAddMatchingNotification_
+    Returned by IOServiceGetMatchingServices_ and IOServiceAddMatchingNotification_.
+    Yielded services are mach ports the consumer must pass to ``IOObjectRelease``.
 
     .. _IOServiceGetMatchingServices: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IOServiceGetMatchingServices
-    '''
+    """
+
     def __init__(self, iterator):
         self._obj = iterator
+
     def release(self):
         _iokit.IOObjectRelease(self._obj)
+
     def __iter__(self):
         return self
+
     def __next__(self):
-        '''IOIteratorNext_ wrapper
+        """IOIteratorNext_ wrapper
 
         Returns the next object in an iteration.
-        
+
         .. _IOIteratorNext: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IOIteratorNext
-        '''
+        """
         service = _iokit.IOIteratorNext(self._obj)
         if not service:
             raise StopIteration
         return service
 
-def _callback(context, iterator):
-    context(IOIterator(iterator))
 
-def _path_callback(context, iterator):
-    generator = (IORegistryEntrySearchCFProperty(service, kIOServicePlane, kIOCalloutDeviceKey) for service in IOIterator(iterator))
-    context(generator)
+# refcon -> bound receiver method; ctypes cannot safely round-trip Python objects through void*
+_receivers = {}
 
-_notification      = NOTIFICATION(_callback)
+
+def _callback(refcon, iterator):
+    _receivers[refcon](IOIterator(iterator))
+
+
+def _path_callback(refcon, iterator):
+    paths = []
+    for service in IOIterator(
+        iterator
+    ):  # must drain the iterator to re-arm the notification
+        path = IORegistryEntrySearchCFProperty(
+            service, kIOServicePlane, kIOCalloutDeviceKey
+        )
+        _iokit.IOObjectRelease(service)
+        if path is not None:
+            paths.append(path)
+    _receivers[refcon](paths)
+
+
+_notification = NOTIFICATION(_callback)
 _path_notification = NOTIFICATION(_path_callback)
 
+
 class IONotificationPort(object):
-    '''IONotificationPortCreate_ wrapper
+    """IONotificationPortCreate_ wrapper
 
     Creates a notification object for receiving IOKit notifications of new devices or state changes.
 
     .. _IONotificationPortCreate: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IONotificationPortCreate
-    '''
-    def __init__(self, master_port = kIOMasterPortDefault):
+    """
+
+    def __init__(self, master_port=kIOMasterPortDefault):
         self._obj = _iokit.IONotificationPortCreate(master_port)
 
     def __del__(self):
         _iokit.IONotificationPortDestroy(self._obj)
 
     def addMatchingNotifications(self, matching, receiver):
-        '''Rich IOServiceAddMatchingNotification_ wrapper
+        """Rich IOServiceAddMatchingNotification_ wrapper
 
         Look up registered IOService objects that match a matching dictionary, and
         hooks notification requests to specially named methods on receiver.
@@ -169,15 +254,13 @@ class IONotificationPort(object):
 
         The method should expect a single argument, which will be an :class:`.IOIterator`.  As a
         convenience, receiver can also implement methods whose names start with `on_path_`
-        instead of `on_`.  These methods will receiver a generator which yields path names for
-        the relevant devices.
+        instead of `on_`.  These methods will receive a list of path names for the relevant devices.
 
 
         Sample_ receiver implementation::
 
-            from CoreFoundation import *
             from IOKit import *
-            
+
             port = IONotificationPort()
 
             matching = IOServiceMatching()
@@ -187,83 +270,130 @@ class IONotificationPort(object):
             class Receiver(object):
                 def on_path_match(self, paths):
                     for path in paths:
-                        print '%s matched' % path
+                        print(path, 'matched')
                 def on_path_terminate(self, paths):
                     for path in paths:
-                        print '%s terminated' % path
+                        print(path, 'terminated')
 
             receiver = Receiver()
             iterator = port.addMatchingNotifications(matching, receiver)
 
-            source = port.getRunLoopSource()
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode)
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), port.getRunLoopSource(), kCFRunLoopDefaultMode)
             CFRunLoopRun()
-        
+
         .. _IOServiceAddMatchingNotification: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IOServiceMatchingAddNotification
         .. _Sample: https://developer.apple.com/library/mac/#documentation/DeviceDrivers/Conceptual/USBBook/USBDeviceInterfaces/USBDevInterfaces.html
-        '''
+        """
         map = (
-            (kIOPublishNotification,        'on_publish',               _notification),
-            (kIOFirstPublishNotification,   'on_first_publish',         _notification),
-            (kIOMatchedNotification,        'on_match',                 _notification),
-            (kIOFirstMatchNotification,     'on_first_match',           _notification),
-            (kIOTerminatedNotification,     'on_terminate',             _notification),
-            (kIOPublishNotification,        'on_path_publish',          _path_notification),
-            (kIOFirstPublishNotification,   'on_path_first_publish',    _path_notification),
-            (kIOMatchedNotification,        'on_path_match',            _path_notification),
-            (kIOFirstMatchNotification,     'on_path_first_match',      _path_notification),
-            (kIOTerminatedNotification,     'on_path_terminate',        _path_notification),
+            (kIOPublishNotification, "on_publish", _notification),
+            (kIOFirstPublishNotification, "on_first_publish", _notification),
+            (kIOMatchedNotification, "on_match", _notification),
+            (kIOFirstMatchNotification, "on_first_match", _notification),
+            (kIOTerminatedNotification, "on_terminate", _notification),
+            (kIOPublishNotification, "on_path_publish", _path_notification),
+            (kIOFirstPublishNotification, "on_path_first_publish", _path_notification),
+            (kIOMatchedNotification, "on_path_match", _path_notification),
+            (kIOFirstMatchNotification, "on_path_first_match", _path_notification),
+            (kIOTerminatedNotification, "on_path_terminate", _path_notification),
         )
-
-        obj = self._obj
-        matching_id = pyobjc_id(matching)
 
         iterators = {}
         for k, v, n in map:
             attr = getattr(receiver, v, None)
             if not attr:
                 continue
-            wrap = py_object(attr)
-            setattr(receiver, k + '_ctype', wrap) # keep reference
-            it = c_void_p()
-            ret = _iokit.IOServiceAddMatchingNotification(obj, k, matching_id, n, wrap, byref(it))
+            refcon = len(_receivers) + 1  # never 0 so a NULL refcon is always a bug
+            _receivers[refcon] = attr
+            it = c_uint32()
+            _cf.CFRetain(
+                matching.ptr
+            )  # IOServiceAddMatchingNotification consumes one reference
+            ret = _iokit.IOServiceAddMatchingNotification(
+                self._obj, k.encode(), matching.ptr, n, refcon, byref(it)
+            )
             if ret:
                 raise IOException(ret)
-            n(wrap, it)
-            iterators[v] = it
+            n(
+                refcon, it.value
+            )  # arm the notification and process already present devices
+            iterators[v] = IOIterator(it.value)
 
         return iterators
 
     def getRunLoopSource(self):
-        '''IONotificationPortGetRunLoopSource_ wrapper
+        """IONotificationPortGetRunLoopSource_ wrapper
+
+        Returns a raw CFRunLoopSourceRef usable with :func:`CFRunLoopAddSource`.
 
         .. _IONotificationPortGetRunLoopSource: https://developer.apple.com/library/mac/#documentation/IOKit/Reference/IOKitLib_header_reference/Reference/reference.html#//apple_ref/doc/c_ref/IONotificationPortGetRunLoopSource
-        '''
-        source = _iokit.IONotificationPortGetRunLoopSource(self._obj)
-        return CFRunLoopSourceRef(c_void_p = source)
+        """
+        return _iokit.IONotificationPortGetRunLoopSource(self._obj)
 
-if __name__ == '__main__':
+    async def events(self, matching):
+        """Asynchronously yield ``(event, path)`` tuples, with event ``"match"`` or ``"terminate"``.
 
+        Must run on a `rubicon-objc`_ event loop, which is driven by the same CFRunLoop
+        IOKit delivers notifications on, so no helper thread is needed::
+
+            asyncio.run(main(), loop_factory=RubiconEventLoop)
+
+        Close the generator (``aclose()`` or leaving the ``async for``) to detach from the run loop.
+
+        .. _rubicon-objc: https://rubicon-objc.readthedocs.io/
+        """
+        loop = asyncio.get_running_loop()
+        if not any(c.__module__.startswith("rubicon.objc") for c in type(loop).__mro__):
+            raise RuntimeError(
+                "events() requires rubicon.objc.eventloop.RubiconEventLoop"
+            )
+        queue = asyncio.Queue()
+
+        def forward(event):
+            def callback(_self, paths):
+                for path in paths:
+                    queue.put_nowait((event, path))
+
+            return callback
+
+        class Receiver:
+            on_path_match = forward("match")
+            on_path_terminate = forward("terminate")
+
+        iterators = self.addMatchingNotifications(matching, Receiver())
+        run_loop = CFRunLoopGetCurrent()  # the thread running `loop`
+        source = self.getRunLoopSource()
+        CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode)
+            for iterator in iterators.values():
+                iterator.release()
+
+
+if __name__ == "__main__":
     port = IONotificationPort()
 
     matching = IOServiceMatching()
     matching[kUSBVendorID] = 0x0451
-    matching[kUSBProductID] = 0xf432
+    matching[kUSBProductID] = 0xF432
 
     class Receiver(object):
         def on_path_match(self, paths):
             for path in paths:
-                print(path, 'matched')
-#                self.serial = serial.serial_for_url(port, baudrate=9600, parity=serial.PARITY_EVEN, stopbits=serial.STOPBITS_TWO, timeout=1)
+                print(path, "matched")
+
+        #                self.serial = serial.serial_for_url(port, baudrate=9600, parity=serial.PARITY_EVEN, stopbits=serial.STOPBITS_TWO, timeout=1)
 
         def on_path_terminate(self, paths):
             for path in paths:
-                print(path, 'terminated')
+                print(path, "terminated")
 
     receiver = Receiver()
     iterator = port.addMatchingNotifications(matching, receiver)
 
-    source = port.getRunLoopSource()
-    
-    assert not CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopDefaultMode)
+    CFRunLoopAddSource(
+        CFRunLoopGetCurrent(), port.getRunLoopSource(), kCFRunLoopDefaultMode
+    )
     CFRunLoopRun()
