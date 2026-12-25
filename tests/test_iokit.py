@@ -2,7 +2,9 @@ import sys
 
 import pytest
 
-pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="requires macOS I/O Kit")
+pytestmark = pytest.mark.skipif(
+    sys.platform != "darwin", reason="requires macOS I/O Kit"
+)
 
 
 def test_matching_dictionary_and_notification_port():
