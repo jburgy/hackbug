@@ -28,6 +28,8 @@ def test_matching_dictionary_and_notification_port():
 def test_events_stops_cleanly_without_devices():
     import asyncio
 
+    from rubicon.objc.eventloop import RubiconEventLoop
+
     from source import IOKit
 
     matching = IOKit.IOServiceMatching()
@@ -40,4 +42,4 @@ def test_events_stops_cleanly_without_devices():
             await asyncio.wait_for(anext(events), timeout=0.5)
         await events.aclose()
 
-    asyncio.run(main())
+    asyncio.run(main(), loop_factory=RubiconEventLoop)

@@ -13,7 +13,6 @@ Everything is done with :mod:`ctypes` against the IOKit and CoreFoundation frame
 """
 
 import asyncio
-import threading
 from ctypes import (
     CDLL,
     CFUNCTYPE,
@@ -92,11 +91,11 @@ _cf.CFRelease.argtypes = [c_void_p]
 _cf.CFRunLoopGetCurrent.restype = c_void_p
 _cf.CFRunLoopAddSource.argtypes = [c_void_p, c_void_p, c_void_p]
 _cf.CFRunLoopRun.argtypes = []
-_cf.CFRunLoopStop.argtypes = [c_void_p]
+_cf.CFRunLoopRemoveSource.argtypes = [c_void_p, c_void_p, c_void_p]
 
 CFRunLoopGetCurrent = _cf.CFRunLoopGetCurrent
 CFRunLoopRun = _cf.CFRunLoopRun
-CFRunLoopStop = _cf.CFRunLoopStop
+CFRunLoopRemoveSource = _cf.CFRunLoopRemoveSource
 
 
 def CFRunLoopAddSource(run_loop, source, mode):
@@ -403,17 +402,26 @@ class IONotificationPort(object):
     async def events(self, matching):
         """Asynchronously yield ``(event, path)`` tuples, with event ``"match"`` or ``"terminate"``.
 
-        A helper thread runs the CFRunLoop that IOKit needs and hands each
-        notification to the running asyncio loop with ``call_soon_threadsafe``.
-        Close the generator (``aclose()`` or leaving the ``async for``) to stop the thread.
+        Must run on a `rubicon-objc`_ event loop, which is driven by the same CFRunLoop
+        IOKit delivers notifications on, so no helper thread is needed::
+
+            asyncio.run(main(), loop_factory=RubiconEventLoop)
+
+        Close the generator (``aclose()`` or leaving the ``async for``) to detach from the run loop.
+
+        .. _rubicon-objc: https://rubicon-objc.readthedocs.io/
         """
         loop = asyncio.get_running_loop()
+        if not any(c.__module__.startswith("rubicon.objc") for c in type(loop).__mro__):
+            raise RuntimeError(
+                "events() requires rubicon.objc.eventloop.RubiconEventLoop"
+            )
         queue = asyncio.Queue()
 
         def forward(event):
             def callback(_self, paths):
                 for path in paths:
-                    loop.call_soon_threadsafe(queue.put_nowait, (event, path))
+                    queue.put_nowait((event, path))
 
             return callback
 
@@ -422,25 +430,14 @@ class IONotificationPort(object):
             on_path_terminate = forward("terminate")
 
         iterators = self.addMatchingNotifications(matching, Receiver())
-        run_loop = []
-        ready = threading.Event()
-
-        def run():
-            current = CFRunLoopGetCurrent()
-            CFRunLoopAddSource(current, self.getRunLoopSource(), kCFRunLoopDefaultMode)
-            run_loop.append(current)
-            ready.set()
-            CFRunLoopRun()
-
-        thread = threading.Thread(target=run, name="IOKit-runloop", daemon=True)
-        thread.start()
+        run_loop = CFRunLoopGetCurrent()  # the thread running `loop`
+        source = self.getRunLoopSource()
+        CFRunLoopAddSource(run_loop, source, kCFRunLoopDefaultMode)
         try:
             while True:
                 yield await queue.get()
         finally:
-            ready.wait()
-            CFRunLoopStop(run_loop[0])
-            thread.join()
+            CFRunLoopRemoveSource(run_loop, source, kCFRunLoopDefaultMode)
             for iterator in iterators.values():
                 iterator.release()
 
