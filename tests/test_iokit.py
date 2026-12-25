@@ -8,6 +8,8 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_matching_dictionary_and_notification_port():
+    from rubicon.objc import py_from_ns
+
     from source import IOKit
 
     matching = IOKit.IOServiceMatching()
@@ -15,7 +17,7 @@ def test_matching_dictionary_and_notification_port():
     matching[IOKit.kUSBProductID] = 0xF432
 
     assert matching[IOKit.kIOProviderClassKey] == "IOUSBDevice"
-    assert matching[IOKit.kUSBVendorID] == 0x0451
+    assert py_from_ns(matching[IOKit.kUSBVendorID]) == 0x0451
 
     class Receiver:
         def on_path_match(self, paths):
